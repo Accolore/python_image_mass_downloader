@@ -17,6 +17,7 @@ Questo programma legge una lista di URL di immagini da un file di testo, rimuove
 
 2. Installa le dipendenze del progetto:
    ```bash
+   uv init
    uv sync
    ```
 
@@ -144,4 +145,5 @@ uv sync
 ## Licenza
 
 Questo progetto è fornito così com'è, senza garanzie.
+
 
