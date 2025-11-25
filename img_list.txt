@@ -1,0 +1,8 @@
+https://yoursite.com/image01.jpg
+https://yoursite.com/image02.jpg
+https://yoursite.com/image03.jpg
+https://yoursite.com/image04.jpg
+https://yoursite.com/image05.jpg
+https://yoursite.com/image06.jpg
+https://yoursite.com/image07.jpg
+https://yoursite.com/image08.jpg
