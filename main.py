@@ -8,17 +8,23 @@ limited to 3 at a time.
 
 import asyncio
 import sys
+from io import BytesIO
 from pathlib import Path
 from urllib.parse import urlparse
 
 import httpx
+from PIL import Image
 
-
-# Configuration constants
-INPUT_FILE = "img_list.txt"
-OUTPUT_DIR = "IMAGES"
-MAX_CONCURRENT_DOWNLOADS = 3
-MAX_CONSECUTIVE_ERRORS = 5
+from config import (
+    ERROR_LOG_FILE,
+    INPUT_FILE,
+    MAX_CONCURRENT_DOWNLOADS,
+    MAX_CONSECUTIVE_ERRORS,
+    MAX_DOWNLOAD_RETRIES,
+    MAX_IMAGE_LONGEST_SIDE,
+    OUTPUT_DIR,
+    get_error_log_path,
+)
 
 
 def load_urls_from_file(file_path: str) -> list[str]:
@@ -80,6 +86,21 @@ def create_output_directory(dir_path: str) -> Path:
     return output_dir
 
 
+def log_download_error(url: str, message: str) -> None:
+    """
+    Append a download error entry to the error log file.
+    
+    Only the source URL and a short message are stored, never local file paths.
+    
+    Args:
+        url: Source URL of the image that caused the error
+        message: Human-readable error message
+    """
+    log_path = get_error_log_path()
+    with open(log_path, "a", encoding="utf-8") as log_file:
+        log_file.write(f"URL: {url} - ERROR: {message}\n")
+
+
 def get_filename_from_url(url: str) -> str:
     """
     Extract filename from URL.
@@ -88,17 +109,84 @@ def get_filename_from_url(url: str) -> str:
         url: URL string
         
     Returns:
-        Filename extracted from URL, or 'image' if extraction fails
+        Filename extracted from URL, or a default name if extraction fails.
     """
     parsed = urlparse(url)
     filename = Path(parsed.path).name
     
     # If no filename found, use a default
-    if not filename or "." not in filename:
-        # Try to get extension from content-type or use .jpg as default
-        filename = "image.jpg"
+    if not filename:
+        filename = "image"
     
     return filename
+
+
+def get_expected_format_and_filename(filename: str) -> tuple[str, str]:
+    """
+    Determine expected image format and normalized filename based on extension.
+    
+    The expected format is derived from the file extension in the URL.
+    If the extension is unknown or missing, JPEG is used as default.
+    
+    Args:
+        filename: Original filename (may have any extension or none)
+        
+    Returns:
+        Tuple of (expected_format, normalized_filename)
+        - expected_format: String used by Pillow (e.g. 'JPEG', 'PNG')
+        - normalized_filename: Filename with normalized extension (e.g. '.jpg', '.png')
+    """
+    path = Path(filename)
+    stem = path.stem or "image"
+    ext = path.suffix.lower()
+    
+    if ext in {".jpg", ".jpeg"}:
+        expected_format = "JPEG"
+        normalized_ext = ".jpg"
+    elif ext == ".png":
+        expected_format = "PNG"
+        normalized_ext = ".png"
+    elif ext == ".webp":
+        expected_format = "WEBP"
+        normalized_ext = ".webp"
+    elif ext == ".gif":
+        expected_format = "GIF"
+        normalized_ext = ".gif"
+    else:
+        # Default to JPEG if extension is missing or not recognized as an image
+        expected_format = "JPEG"
+        normalized_ext = ".jpg"
+    
+    return expected_format, f"{stem}{normalized_ext}"
+
+
+def resize_image_max_side(image: Image.Image, max_side: int) -> Image.Image:
+    """
+    Resize an image so that its longest side is at most max_side pixels.
+    
+    Aspect ratio is preserved. If the image is already smaller than max_side
+    on both dimensions, it is returned unchanged.
+    
+    Args:
+        image: PIL Image instance
+        max_side: Maximum size (in pixels) for the longest side
+        
+    Returns:
+        A resized PIL Image instance
+    """
+    width, height = image.size
+    longest_side = max(width, height)
+    
+    # If the longest side is strictly smaller than max_side, no resize is needed
+    if longest_side < max_side:
+        return image
+    
+    scale = max_side / float(longest_side)
+    new_width = int(width * scale)
+    new_height = int(height * scale)
+    
+    # Use high-quality resampling for better results
+    return image.resize((new_width, new_height), Image.Resampling.LANCZOS)
 
 
 async def download_image(
@@ -107,7 +195,7 @@ async def download_image(
     output_dir: Path,
     index: int,
     total: int,
-) -> bool:
+) -> tuple[bool, bool]:
     """
     Download a single image from URL.
     
@@ -119,44 +207,82 @@ async def download_image(
         total: Total number of images to download
         
     Returns:
-        True if download succeeded, False otherwise
+        Tuple:
+            - success: True if download succeeded or was skipped, False otherwise
+            - skipped: True if the image was already present and has been skipped
     """
-    try:
-        print(f"[{index} / {total}] Downloading: {url}")
-        
-        # Make the request
-        response = await client.get(url, timeout=30.0)
-        response.raise_for_status()
-        
-        # Determine filename
-        filename = get_filename_from_url(url)
-        file_path = output_dir / filename
-        
-        # Handle filename conflicts by adding a number suffix
-        counter = 1
-        original_file_path = file_path
-        while file_path.exists():
-            stem = original_file_path.stem
-            suffix = original_file_path.suffix
-            file_path = output_dir / f"{stem}_{counter}{suffix}"
-            counter += 1
-        
-        # Save the image
-        with open(file_path, "wb") as f:
-            f.write(response.content)
-        
-        print(f"[{index} / {total}] ✓ Saved: {file_path.name}")
-        return True
-        
-    except httpx.HTTPStatusError as e:
-        print(f"[{index} / {total}] ✗ HTTP error {e.response.status_code} for {url}")
-        return False
-    except httpx.RequestError as e:
-        print(f"[{index} / {total}] ✗ Request error for {url}: {e}")
-        return False
-    except Exception as e:
-        print(f"[{index} / {total}] ✗ Error downloading {url}: {e}")
-        return False
+    # Determine base filename and expected image format from URL
+    raw_filename = get_filename_from_url(url)
+    expected_format, normalized_filename = get_expected_format_and_filename(raw_filename)
+    file_path = output_dir / normalized_filename
+
+    # If the image already exists, skip download
+    if file_path.exists():
+        print(f"[{index} / {total}] ✓ Skipping existing file: {file_path.name} (URL: {url})")
+        return True, True
+
+    last_error_message = ""
+
+    # Try to download and process the image up to MAX_DOWNLOAD_RETRIES times
+    for attempt in range(1, MAX_DOWNLOAD_RETRIES + 1):
+        try:
+            print(
+                f"[{index} / {total}] Downloading (attempt {attempt}/{MAX_DOWNLOAD_RETRIES}): {url}"
+            )
+
+            # Make the request
+            response = await client.get(url, timeout=30.0)
+            response.raise_for_status()
+
+            # Open image from bytes
+            image_bytes = BytesIO(response.content)
+            with Image.open(image_bytes) as img:
+                # Get actual format reported by Pillow (may be None)
+                actual_format = (img.format or "").upper()
+
+                # Resize so that the longest side is at most the configured value
+                img = resize_image_max_side(img, MAX_IMAGE_LONGEST_SIDE)
+
+                # If expected format is JPEG, ensure RGB for compatibility
+                if expected_format == "JPEG" and img.mode not in ("RGB", "L"):
+                    img = img.convert("RGB")
+
+                # If expected format differs from actual, saving in expected_format
+                # will convert the image data to the desired format.
+                save_kwargs: dict = {}
+                if expected_format == "JPEG":
+                    save_kwargs["quality"] = 90
+
+                img.save(file_path, format=expected_format, **save_kwargs)
+
+            print(
+                f"[{index} / {total}] ✓ Saved ({expected_format}, resized): {file_path.name}"
+            )
+            return True, False
+
+        except httpx.HTTPStatusError as e:
+            last_error_message = f"HTTP error {e.response.status_code}"
+        except httpx.RequestError as e:
+            last_error_message = f"Request error: {e}"
+        except Exception:
+            # Generic error without exposing local file path, only the source URL
+            last_error_message = "Unexpected error while downloading or processing image"
+
+        # If we are here, an error occurred in this attempt
+        if attempt < MAX_DOWNLOAD_RETRIES:
+            print(
+                f"[{index} / {total}] ✗ {last_error_message} for URL: {url} "
+                f"- retrying ({attempt}/{MAX_DOWNLOAD_RETRIES})..."
+            )
+            continue
+
+        # All attempts failed: log and report final error
+        print(
+            f"[{index} / {total}] ✗ {last_error_message} for URL: {url} "
+            f"- giving up after {MAX_DOWNLOAD_RETRIES} attempts"
+        )
+        log_download_error(url, last_error_message)
+        return False, False
 
 
 async def download_all_images(
@@ -164,7 +290,7 @@ async def download_all_images(
     output_dir: Path,
     max_concurrent: int = MAX_CONCURRENT_DOWNLOADS,
     max_consecutive_errors: int = MAX_CONSECUTIVE_ERRORS,
-) -> tuple[int, int, bool]:
+) -> tuple[int, int, int, bool]:
     """
     Download all images with limited concurrency.
     Stops if more than max_consecutive_errors consecutive errors occur.
@@ -179,18 +305,23 @@ async def download_all_images(
         max_consecutive_errors: Maximum consecutive errors before stopping
         
     Returns:
-        Tuple of (successful_downloads, failed_downloads, was_stopped_early)
+        Tuple of (downloaded_count, failed_count, skipped_count, was_stopped_early)
     """
     semaphore = asyncio.Semaphore(max_concurrent)
     total = len(urls)
-    successful = 0
+    downloaded = 0
     failed = 0
+    skipped = 0
     consecutive_errors = 0
     processed_count = 0
     was_stopped_early = False
     
-    async def download_with_semaphore(url: str, index: int) -> bool:
-        """Download a single image with semaphore control."""
+    async def download_with_semaphore(url: str, index: int) -> tuple[bool, bool]:
+        """Download a single image with semaphore control.
+
+        Returns:
+            Tuple[success, skipped]
+        """
         async with semaphore:
             async with httpx.AsyncClient() as client:
                 return await download_image(client, url, output_dir, index, total)
@@ -213,13 +344,16 @@ async def download_all_images(
             break
         
         # Download (semaphore ensures max_concurrent limit, but we process sequentially)
-        result = await download_with_semaphore(url, index + 1)
+        success, was_skipped = await download_with_semaphore(url, index + 1)
         processed_count += 1
         
-        # Update consecutive error counter
-        if result:
+        # Update consecutive error counter and counters
+        if success:
             consecutive_errors = 0  # Reset on success
-            successful += 1
+            if was_skipped:
+                skipped += 1
+            else:
+                downloaded += 1
         else:
             consecutive_errors += 1
             failed += 1
@@ -237,7 +371,7 @@ async def download_all_images(
                 )
                 break
     
-    return successful, failed, was_stopped_early
+    return downloaded, failed, skipped, was_stopped_early
 
 
 def main() -> None:
@@ -264,7 +398,7 @@ def main() -> None:
         print(f"\nStarting downloads (max {MAX_CONCURRENT_DOWNLOADS} concurrent)...")
         print("-" * 80)
         
-        successful, failed, was_stopped_early = asyncio.run(
+        downloaded, failed, skipped, was_stopped_early = asyncio.run(
             download_all_images(
                 unique_urls,
                 output_dir,
@@ -278,12 +412,13 @@ def main() -> None:
         if was_stopped_early:
             print(f"\nDownload interrotto a causa di troppi errori consecutivi!")
         else:
-            print(f"\nDownload complete!")
-        print(f"Successful: {successful}")
+            print(f"\nDownload completo!")
+        print(f"Downloaded: {downloaded}")
         print(f"Failed: {failed}")
-        print(f"Total processati: {successful + failed}")
+        print(f"Skipped (already present): {skipped}")
+        print(f"Total processed: {downloaded + failed + skipped}")
         if was_stopped_early:
-            print(f"Total rimanenti: {len(unique_urls) - (successful + failed)}")
+            print(f"Total remaining: {len(unique_urls) - (downloaded + failed + skipped)}")
         
     except FileNotFoundError as e:
         print(f"Error: {e}", file=sys.stderr)
